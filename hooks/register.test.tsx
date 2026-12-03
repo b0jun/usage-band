@@ -1,11 +1,13 @@
 import type { On } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 
-import { parsePlace, shorten } from './register'
+import { elapsedPercent, paceNote, parsePlace, shorten } from './register'
 
 const NOW = new Date(2026, 10, 13, 10, 0).getTime()
 const FIVE_HOUR_RESET = new Date(2026, 10, 13, 15, 20).toISOString()
 const WEEK_RESET = new Date(2026, 10, 16, 9, 0).toISOString()
+// 5시간 창이 3시간 지나 60%가 흐른 시점. 주간 창은 금 10:00 → 월 09:00 초기화라 97/168(약 58%)이 흘렀다
+const IN_TWO_HOURS = new Date(NOW + 2 * 60 * 60 * 1000).toISOString()
 
 const BAND = {
   plugin: 'usage-band',
@@ -29,6 +31,14 @@ const measure = (context: number | undefined, fiveHour: number, week: number) =>
     { kind: 'five_hour', percentUsed: fiveHour, resetsAt: FIVE_HOUR_RESET },
   ],
   changed: ['context' as const, 'rateLimits' as const],
+})
+
+const paced = (context: number, fiveHour: number, week: number) => ({
+  ...measure(context, fiveHour, week),
+  rateLimits: [
+    { kind: 'seven_day', percentUsed: week, resetsAt: WEEK_RESET },
+    { kind: 'five_hour', percentUsed: fiveHour, resetsAt: IN_TWO_HOURS },
+  ],
 })
 
 test('데스크톱 띠에 컨텍스트, 5시간, 주간 순서로 값과 초기화 시각이 나온다', async ($, on) => {
@@ -405,4 +415,93 @@ test('복사 응답이 없으면 실패로 단정하지 않고 확인하지 못�
   await ui.press({ key: 'copy-branch' })
   expect(toasts).toEqual(['브랜치 복사 여부를 확인하지 못했습니다 · main'])
   await ui.unmount()
+})
+
+test('초기화 시각으로 한도 창이 지난 비율을 구한다', () => {
+  expect(Math.round(elapsedPercent('five_hour', IN_TWO_HOURS, NOW) ?? -1)).toBe(60)
+  expect(Math.round(elapsedPercent('seven_day', WEEK_RESET, NOW) ?? -1)).toBe(58)
+  expect(elapsedPercent('five_hour', new Date(NOW - 1000).toISOString(), NOW)).toBe(100)
+  expect(elapsedPercent('five_hour', new Date(NOW + 6 * 60 * 60 * 1000).toISOString(), NOW)).toBe(0)
+  expect(elapsedPercent('spend_limit', IN_TWO_HOURS, NOW)).toBeUndefined()
+  expect(elapsedPercent('five_hour', undefined, NOW)).toBeUndefined()
+  expect(elapsedPercent('five_hour', 'not-a-date', NOW)).toBeUndefined()
+})
+
+test('데스크톱 한도 막대에 창이 지난 지점을 눈금으로 긋는다', async ($, on) => {
+  on('clock.now', () => ({ value: NOW }))
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+
+  await $.session.measure(paced(42, 31, 12))
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  const bars = await ui.findAll({ type: 'Svg' })
+  const sources = bars.map(b => String(b.props.source))
+
+  expect(bars.map(b => b.props.alt)).toEqual(['컨텍스트 42%', '5시간 31% · 기간 60% 지남', '주간 12% · 기간 58% 지남'])
+  // 컨텍스트에는 기간이 없어 눈금도, 눈금 양옆을 비우는 mask도 없다
+  expect(sources.map(s => /<rect x="[\d.]+" y="0"/.test(s))).toEqual([false, true, true])
+  expect(sources.map(s => /<g mask="url\(#pace-gap-[\d-]+\)">/.test(s))).toEqual([false, true, true])
+
+  // 눈금 가운데가 56px 막대의 60% 지점(33.6)에 온다
+  const tick = sources[1]?.match(/<rect x="([\d.]+)" y="0" width="([\d.]+)"/)
+  const center = Number(tick?.[1]) + Number(tick?.[2]) / 2
+
+  expect(Math.abs(center - 33.6)).toBeLessThan(0.1)
+  await ui.unmount()
+})
+
+test('터미널 한도 막대에는 창이 지난 칸 사이에 | 를 넣는다', async ($, on) => {
+  on('clock.now', () => ({ value: NOW }))
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+
+  await $.session.measure(paced(50, 31, 12))
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const texts = (await ui.findAll({ type: 'Text' })).map(t => t.text)
+
+  // 컨텍스트는 그대로 8칸, 5시간은 60%(5번째 칸 뒤), 주간은 58%(5번째 칸 뒤)
+  expect(texts).toContain('▰▰▰▰▱▱▱▱')
+  expect(texts).toContain('▰▰▱▱▱|▱▱▱')
+  expect(texts).toContain('▰▱▱▱▱|▱▱▱')
+  await ui.unmount()
+})
+
+test('지금까지의 속도로 한도에 닿을 시각을 어림한다', () => {
+  // 5시간 창이 3시간 지나 65%면 남은 35%에 약 1시간 37분이 걸려 초기화(12:00) 전에 닿는다
+  expect(paceNote('five_hour', 65, IN_TWO_HOURS, NOW)).toBe('이 속도면 11:36쯤 한도 도달')
+  expect(paceNote('five_hour', 31, IN_TWO_HOURS, NOW)).toBe('이 속도면 초기화까지 여유 있음')
+  // 주간 창이 97시간 지나 80%면 24시간 15분 뒤인 토요일에 닿는다
+  expect(paceNote('seven_day', 80, WEEK_RESET, NOW)).toBe('이 속도면 토 10:15쯤 한도 도달')
+  expect(paceNote('seven_day', 100, WEEK_RESET, NOW)).toBe('한도에 닿음')
+  expect(paceNote('five_hour', 0, IN_TWO_HOURS, NOW)).toBe('이 속도면 초기화까지 여유 있음')
+  expect(paceNote('spend_limit', 50, IN_TWO_HOURS, NOW)).toBeUndefined()
+  expect(paceNote('five_hour', 50, undefined, NOW)).toBeUndefined()
+})
+
+test('데스크톱 막대에 마우스를 올리면 사용률, 지난 기간, 도달 예상을 툴팁으로 보여준다', async ($, on) => {
+  on('clock.now', () => ({ value: NOW }))
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+
+  const titles = async () => {
+    const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+    const bars = await ui.findAll({ type: 'Svg' })
+
+    // <title> 툴팁은 isInteractive로 그릴 때만 뜬다
+    expect(bars.map(b => b.props.isInteractive)).toEqual([true, true, true])
+
+    const found = bars.map(b => String(b.props.source).match(/<title>(.*?)<\/title>/)?.[1])
+    await ui.unmount()
+
+    return found
+  }
+
+  await $.session.measure(paced(42, 65, 12))
+  expect(await titles()).toEqual([
+    '컨텍스트 42% 사용',
+    '5시간 65% 사용 · 기간 60% 지남 · 이 속도면 11:36쯤 한도 도달',
+    '주간 12% 사용 · 기간 58% 지남 · 이 속도면 초기화까지 여유 있음',
+  ])
+
+  await $.session.measure(measure(undefined, 31, 12))
+  expect((await titles())[0]).toBe('컨텍스트 사용률 모름')
 })

@@ -18,10 +18,21 @@ const CRIT = 90
 const BAR_WIDTH = 56
 const BAR_HEIGHT = 6
 const TERMINAL_CELLS = 8
+// 페이스 눈금은 막대 위아래로 삐져나오게 긋고, 양옆의 막대를 배경이 비치게 잘라
+// 채움이 눈금과 같은 회색이어도 구분되게 한다
+const TICK_OVERHANG = 2
+const TICK_WIDTH = 1.5
+const TICK_GAP = 1
+const SVG_HEIGHT = BAR_HEIGHT + TICK_OVERHANG * 2
 
 // SVG는 이미지로 그려져 테마 색을 못 받으므로 라이트·다크 양쪽에서 읽히는 색만 쓴다
 const BAR_TRACK = 'rgba(128,128,128,0.28)'
 const BAR_FILL = { normal: 'rgba(128,128,128,0.85)', warn: '#d98a12', crit: '#e5484d' } as const
+const TICK_COLOR = 'rgb(128,128,128)'
+
+const HOUR_MS = 60 * 60 * 1000
+// 길이가 정해진 한도 창만 페이스를 그린다. 지출 한도처럼 길이를 모르는 창은 빠진다
+const WINDOW_MS: Record<string, number> = { five_hour: 5 * HOUR_MS, seven_day: 7 * 24 * HOUR_MS }
 
 const LABELS: Record<string, string> = { five_hour: '5시간', seven_day: '주간', spend_limit: '지출 한도' }
 const ORDER = ['five_hour', 'seven_day']
@@ -29,7 +40,14 @@ const DAYS = ['일', '월', '화', '수', '목', '금', '토']
 
 type Level = 'normal' | 'warn' | 'crit'
 
-type Meter = { key: string; label: string; percent: number | undefined; reset: string | undefined }
+type Meter = {
+  key: string
+  label: string
+  percent: number | undefined
+  reset: string | undefined
+  elapsed: number | undefined
+  note: string | undefined
+}
 
 const levelOf = (percent: number | undefined): Level =>
   percent === undefined ? 'normal' : percent >= CRIT ? 'crit' : percent >= WARN ? 'warn' : 'normal'
@@ -46,45 +64,140 @@ const rank = (kind: string) => {
 
 const pad = (n: number) => String(n).padStart(2, '0')
 
-export const formatReset = (resetsAt: string | undefined, now: number): string | undefined => {
+const resetTime = (resetsAt: string | undefined): number | undefined => {
   if (!resetsAt) {
     return undefined
   }
 
-  const at = new Date(resetsAt)
+  const at = new Date(resetsAt).getTime()
 
-  if (Number.isNaN(at.getTime())) {
-    return undefined
-  }
+  return Number.isNaN(at) ? undefined : at
+}
 
-  const today = new Date(now)
-  const isToday = at.toDateString() === today.toDateString()
-  const time = `${pad(at.getHours())}:${pad(at.getMinutes())}`
+// 오늘이면 15:20, 다른 날이면 월 09:00처럼 요일을 붙인다
+const formatWhen = (at: number, now: number) => {
+  const date = new Date(at)
+  const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`
 
-  return isToday ? `${time} 초기화` : `${DAYS[at.getDay()]} ${time} 초기화`
+  return date.toDateString() === new Date(now).toDateString() ? time : `${DAYS[date.getDay()]} ${time}`
+}
+
+export const formatReset = (resetsAt: string | undefined, now: number): string | undefined => {
+  const at = resetTime(resetsAt)
+
+  return at === undefined ? undefined : `${formatWhen(at, now)} 초기화`
 }
 
 const formatPercent = (percent: number | undefined) =>
   percent === undefined ? '–' : `${Math.round(percent)}%`
 
-const barSvg = (percent: number | undefined, level: Level) => {
-  const clamped = percent === undefined ? 0 : Math.max(0, Math.min(100, percent))
+const clampPercent = (percent: number) => Math.max(0, Math.min(100, percent))
+
+// 한도 창이 시작된 뒤 지난 시간의 비율(0~100). 사용량이 이 값을 넘으면 초기화 전에 한도에 닿는 속도다
+export const elapsedPercent = (kind: string, resetsAt: string | undefined, now: number): number | undefined => {
+  const length = WINDOW_MS[kind]
+  const at = resetTime(resetsAt)
+
+  if (!length || at === undefined) {
+    return undefined
+  }
+
+  return clampPercent((1 - (at - now) / length) * 100)
+}
+
+const PACE_SAFE = '이 속도면 초기화까지 여유 있음'
+
+// 창이 시작된 뒤 지금까지의 평균 속도가 이어진다고 보고 한도에 닿을 시각을 어림한다
+export const paceNote = (kind: string, percentUsed: number, resetsAt: string | undefined, now: number): string | undefined => {
+  const length = WINDOW_MS[kind]
+  const at = resetTime(resetsAt)
+
+  if (!length || at === undefined) {
+    return undefined
+  }
+
+  if (percentUsed >= 100) {
+    return '한도에 닿음'
+  }
+
+  const spent = now - (at - length)
+
+  if (percentUsed <= 0 || spent <= 0) {
+    return PACE_SAFE
+  }
+
+  const hit = now + ((100 - percentUsed) / percentUsed) * spent
+
+  return hit < at ? `이 속도면 ${formatWhen(hit, now)}쯤 한도 도달` : PACE_SAFE
+}
+
+const escapeXml = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+
+const barSvg = (percent: number | undefined, level: Level, elapsed: number | undefined, title: string) => {
+  const clamped = percent === undefined ? 0 : clampPercent(percent)
   const fill = (clamped / 100) * BAR_WIDTH
   const r = BAR_HEIGHT / 2
+  const y = TICK_OVERHANG
   const fillRect =
-    fill > 0 ? `<rect width="${fill.toFixed(1)}" height="${BAR_HEIGHT}" rx="${r}" fill="${BAR_FILL[level]}"/>` : ''
+    fill > 0 ? `<rect y="${y}" width="${fill.toFixed(1)}" height="${BAR_HEIGHT}" rx="${r}" fill="${BAR_FILL[level]}"/>` : ''
+  const bar = `<rect y="${y}" width="${BAR_WIDTH}" height="${BAR_HEIGHT}" rx="${r}" fill="${BAR_TRACK}"/>${fillRect}`
+  // <title>은 isInteractive로 그릴 때 데스크톱에서 마우스를 올리면 툴팁으로 뜬다
+  const open =
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${BAR_WIDTH}" height="${SVG_HEIGHT}" viewBox="0 0 ${BAR_WIDTH} ${SVG_HEIGHT}">` +
+    `<title>${escapeXml(title)}</title>`
+
+  if (elapsed === undefined) {
+    return `${open}${bar}</svg>`
+  }
+
+  const tickX = Math.max(0, Math.min(BAR_WIDTH - TICK_WIDTH, (elapsed / 100) * BAR_WIDTH - TICK_WIDTH / 2)).toFixed(1)
+  const gapX = (Number(tickX) - TICK_GAP).toFixed(1)
+  // 한 화면에 막대가 여럿 그려져도 겹치지 않게, 같은 자리를 자르는 mask끼리만 id가 같다
+  const maskId = `pace-gap-${tickX.replace('.', '-')}`
 
   return (
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${BAR_WIDTH}" height="${BAR_HEIGHT}" viewBox="0 0 ${BAR_WIDTH} ${BAR_HEIGHT}">` +
-    `<rect width="${BAR_WIDTH}" height="${BAR_HEIGHT}" rx="${r}" fill="${BAR_TRACK}"/>${fillRect}</svg>`
+    `${open}<defs><mask id="${maskId}">` +
+    `<rect width="${BAR_WIDTH}" height="${SVG_HEIGHT}" fill="#fff"/>` +
+    `<rect x="${gapX}" width="${TICK_WIDTH + TICK_GAP * 2}" height="${SVG_HEIGHT}" fill="#000"/>` +
+    `</mask></defs><g mask="url(#${maskId})">${bar}</g>` +
+    `<rect x="${tickX}" y="0" width="${TICK_WIDTH}" height="${SVG_HEIGHT}" rx="${TICK_WIDTH / 2}" fill="${TICK_COLOR}"/></svg>`
   )
 }
 
-const barText = (percent: number | undefined) => {
-  const clamped = percent === undefined ? 0 : Math.max(0, Math.min(100, percent))
+// 터미널은 칸 사이에 | 를 끼워 넣는다. 폭이 애매한 상자 그리기 문자 대신 ASCII를 써서 한국어 환경에서도 한 칸을 차지한다
+const barText = (percent: number | undefined, elapsed: number | undefined) => {
+  const clamped = percent === undefined ? 0 : clampPercent(percent)
   const filled = Math.round((clamped / 100) * TERMINAL_CELLS)
+  const cells = '▰'.repeat(filled) + '▱'.repeat(TERMINAL_CELLS - filled)
 
-  return '▰'.repeat(filled) + '▱'.repeat(TERMINAL_CELLS - filled)
+  if (elapsed === undefined) {
+    return cells
+  }
+
+  const at = Math.round((elapsed / 100) * TERMINAL_CELLS)
+
+  return `${cells.slice(0, at)}|${cells.slice(at)}`
+}
+
+const barAlt = (m: Meter) =>
+  `${m.label} ${formatPercent(m.percent)}${m.elapsed === undefined ? '' : ` · 기간 ${Math.round(m.elapsed)}% 지남`}`
+
+const barTitle = (m: Meter) => {
+  if (m.percent === undefined) {
+    return `${m.label} 사용률 모름`
+  }
+
+  const parts = [`${m.label} ${formatPercent(m.percent)} 사용`]
+
+  if (m.elapsed !== undefined) {
+    parts.push(`기간 ${Math.round(m.elapsed)}% 지남`)
+  }
+
+  if (m.note) {
+    parts.push(m.note)
+  }
+
+  return parts.join(' · ')
 }
 
 const toLimits = (limits: readonly SessionRateLimit[]): Limit[] =>
@@ -225,12 +338,14 @@ export const register: Register = (on, options) => {
     const meters: Meter[] =
       snap && hasUsage
         ? [
-            { key: 'context', label: '컨텍스트', percent: snap.context, reset: undefined },
+            { key: 'context', label: '컨텍스트', percent: snap.context, reset: undefined, elapsed: undefined, note: undefined },
             ...snap.limits.map(l => ({
               key: l.kind,
               label: labelOf(l.kind),
               percent: l.percentUsed,
               reset: formatReset(l.resetsAt, now),
+              elapsed: elapsedPercent(l.kind, l.resetsAt, now),
+              note: paceNote(l.kind, l.percentUsed, l.resetsAt, now),
             })),
           ]
         : []
@@ -282,10 +397,11 @@ export const register: Register = (on, options) => {
                   {m.label}
                 </Text>
                 <Svg
-                  source={barSvg(m.percent, level)}
-                  alt={`${m.label} ${formatPercent(m.percent)}`}
+                  source={barSvg(m.percent, level, m.elapsed, barTitle(m))}
+                  alt={barAlt(m)}
                   width={BAR_WIDTH}
-                  height={BAR_HEIGHT}
+                  height={SVG_HEIGHT}
+                  isInteractive
                 />
                 <Text size="footnote" tabular color={textColor(level)} weight={level === 'normal' ? 'regular' : 'semibold'}>
                   {formatPercent(m.percent)}
@@ -358,7 +474,7 @@ export const register: Register = (on, options) => {
             return (
               <Box key={m.key} flexDirection="row" gap={1}>
                 <Text dimColor>{m.label}</Text>
-                <Text color={textColor(level)}>{barText(m.percent)}</Text>
+                <Text color={textColor(level)}>{barText(m.percent, m.elapsed)}</Text>
                 <Text color={textColor(level)} bold={level !== 'normal'}>
                   {formatPercent(m.percent)}
                 </Text>
