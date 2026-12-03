@@ -1,7 +1,7 @@
 import type { On } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 
-import { elapsedPercent, paceNote, parsePlace, shorten } from './register'
+import { elapsedPercent, paceNote, parsePlace, parseStatus, shorten } from './register'
 
 const NOW = new Date(2026, 10, 13, 10, 0).getTime()
 const FIVE_HOUR_RESET = new Date(2026, 10, 13, 15, 20).toISOString()
@@ -504,4 +504,100 @@ test('데스크톱 막대에 마우스를 올리면 사용률, 지난 기간, �
 
   await $.session.measure(measure(undefined, 31, 12))
   expect((await titles())[0]).toBe('컨텍스트 사용률 모름')
+})
+
+test('git status 출력에서 커밋 안 한 파일 수와 업스트림보다 앞선 커밋 수를 읽는다', () => {
+  const tracked = parseStatus(
+    '# branch.oid abc\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +2 -1\n' +
+      '1 .M N... 100644 100644 100644 a b src/a.ts\n' +
+      '2 R. N... 100644 100644 100644 a b R100 src/new.ts\tsrc/old.ts\n' +
+      'u UU N... 100644 100644 100644 100644 a b c src/c.ts\n' +
+      '? notes.md\n',
+  )
+  expect(tracked).toEqual({ changes: 4, ahead: 2, isOnBranch: true })
+
+  // 업스트림이 없으면(아직 푸시 안 한 새 브랜치) 앞선 수를 모른다
+  expect(parseStatus('# branch.oid abc\n# branch.head feature/x\n')).toEqual({ changes: 0, ahead: undefined, isOnBranch: true })
+  expect(parseStatus('# branch.oid abc\n# branch.head (detached)\n? a\n')).toEqual({ changes: 1, ahead: undefined, isOnBranch: false })
+})
+
+type GitAnswers = { status: string; remote: string; unpushed: string }
+
+const standInsForGit = (on: On, answers: GitAnswers, runs: (readonly string[])[] = []) => {
+  on('clock.now', () => ({ value: NOW }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 200000 }, rateLimits: [] } }))
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('process.run', (_, e) => {
+    runs.push(e.argv)
+    const a = e.argv
+    const stdout = a.includes('rev-parse')
+      ? '/repo\n/repo/.git\n/repo/.git\nmain\n'
+      : a.includes('status')
+        ? answers.status
+        : a.includes('remote')
+          ? answers.remote
+          : a.includes('rev-list')
+            ? answers.unpushed
+            : ''
+
+    return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+}
+
+const TRACKED_DIRTY = '# branch.oid abc\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +2 -0\n1 .M x a\n1 M. x b\n? c\n'
+const TRACKED_CLEAN = '# branch.oid abc\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +0 -0\n'
+
+test('브랜치 옆에 커밋 안 한 파일 수(●)와 푸시 안 한 커밋 수(↑)를 표시한다', async ($, on) => {
+  const runs: (readonly string[])[] = []
+  standInsForGit(on, { status: TRACKED_DIRTY, remote: 'origin\n', unpushed: '' }, runs)
+
+  await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+
+    expect((await ui.findAll({ type: 'Text' })).map(t => t.text)).toEqual(['메인', 'repo', 'main', '●3 ↑2'])
+    await ui.unmount()
+  }
+
+  // 사용자가 터미널에서 돌리는 git과 index.lock을 다투지 않게 잠금 없이 읽는다
+  expect(runs).toContainEqual(['git', '--no-optional-locks', 'status', '--porcelain=v2', '--branch'])
+})
+
+test('업스트림이 없는 새 브랜치는 어느 원격에도 없는 커밋 수를 푸시 안 한 수로 센다', async ($, on) => {
+  standInsForGit(on, { status: '# branch.oid abc\n# branch.head main\n', remote: 'origin\n', unpushed: '1\n' })
+
+  await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  expect((await ui.findAll({ type: 'Text' })).map(t => t.text)).toEqual(['메인', 'repo', 'main', '↑1'])
+  await ui.unmount()
+})
+
+test('원격이 없는 저장소와 깨끗한 작업 트리에는 아무 표시도 붙이지 않는다', async ($, on) => {
+  standInsForGit(on, { status: '# branch.oid abc\n# branch.head main\n', remote: '', unpushed: '7\n' })
+
+  await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  expect((await ui.findAll({ type: 'Text' })).map(t => t.text)).toEqual(['메인', 'repo', 'main'])
+  await ui.unmount()
+})
+
+test('턴이 끝나면 git 상태를 다시 읽어, 커밋하고 푸시한 뒤에는 표시를 지운다', async ($, on) => {
+  const answers: GitAnswers = { status: TRACKED_DIRTY, remote: 'origin\n', unpushed: '' }
+  standInsForGit(on, answers)
+
+  await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+  answers.status = TRACKED_CLEAN
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  expect((await ui.findAll({ type: 'Text' })).map(t => t.text)).toEqual(['메인', 'repo', 'main'])
+  await ui.unmount()
 })

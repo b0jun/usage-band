@@ -238,6 +238,50 @@ export const parsePlace = (cwd: string, exitCode: number, stdout: string): Place
   return { path: top, name: baseName(top), branch, kind: gitDir === commonDir ? 'main' : 'worktree' }
 }
 
+type GitStatus = { changes: number; ahead: number | undefined; isOnBranch: boolean }
+
+// git status --porcelain=v2 --branch는 '# '로 시작하는 브랜치 머리줄과 1·2·u·? 로 시작하는 파일 줄로 이뤄진다.
+// branch.ab는 업스트림이 있을 때만 나온다
+export const parseStatus = (stdout: string): GitStatus => {
+  const lines = stdout.split('\n')
+  const ab = lines.find(l => l.startsWith('# branch.ab '))?.match(/^# branch\.ab \+(\d+) -\d+$/)
+  const head = lines.find(l => l.startsWith('# branch.head '))?.slice('# branch.head '.length)
+
+  return {
+    changes: lines.filter(l => /^[12u?] /.test(l)).length,
+    ahead: ab ? Number(ab[1]) : undefined,
+    isOnBranch: !!head && head !== '(detached)',
+  }
+}
+
+const readGit = async ($: PlaceDollar, top: string): Promise<Pick<Place, 'changes' | 'unpushed'>> => {
+  const git = (args: string[]) => $.process.run(['git', ...args], { cwd: top, timeoutMs: 5000 }).catch(() => undefined)
+  // 사용자가 터미널에서 돌리는 git과 index.lock을 다투지 않게 잠금 없이 읽는다
+  const s = await git(['--no-optional-locks', 'status', '--porcelain=v2', '--branch'])
+
+  if (!s || s.exitCode !== 0) {
+    return {}
+  }
+
+  const status = parseStatus(s.stdout)
+
+  if (status.ahead !== undefined || !status.isOnBranch) {
+    return { changes: status.changes, unpushed: status.ahead }
+  }
+
+  // 업스트림이 없는 새 브랜치는 어느 원격 브랜치에도 없는 커밋을 센다. 원격이 없으면 견줄 곳이 없어 비운다
+  const remotes = await git(['remote'])
+
+  if (!remotes || remotes.exitCode !== 0 || !remotes.stdout.trim()) {
+    return { changes: status.changes }
+  }
+
+  const r = await git(['rev-list', '--count', 'HEAD', '--not', '--remotes'])
+  const count = Number(r?.stdout.trim())
+
+  return { changes: status.changes, unpushed: r?.exitCode === 0 && Number.isInteger(count) ? count : undefined }
+}
+
 const locate = async ($: PlaceDollar) => {
   const cwd = await $.session.cwd().catch(() => undefined)
 
@@ -252,12 +296,17 @@ const locate = async ($: PlaceDollar) => {
     })
     .catch(() => undefined)
   const found = parsePlace(cwd, r?.exitCode ?? 1, r?.stdout ?? '')
+  const here: Place = found.kind === 'folder' ? found : { ...found, ...(await readGit($, found.path)) }
   const before = await read($, place)
   const isSame =
-    before?.path === found.path && before.branch === found.branch && before.kind === found.kind
+    before?.path === here.path &&
+    before.branch === here.branch &&
+    before.kind === here.kind &&
+    before.changes === here.changes &&
+    before.unpushed === here.unpushed
 
   if (!isSame) {
-    await update($, place, () => found)
+    await update($, place, () => here)
   }
 }
 
@@ -311,7 +360,7 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  // 턴 중에 브랜치를 바꿨을 수 있으니 턴이 끝날 때마다 위치를 다시 읽는다
+  // 턴 중에 브랜치를 바꾸거나 커밋·푸시했을 수 있으니 턴이 끝날 때마다 위치와 git 상태를 다시 읽는다
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
     await locate($)
@@ -328,6 +377,10 @@ export const register: Register = (on, options) => {
     const where = await read($, place)
     // 폴더명과 같은 브랜치는 한 번만 보여준다. 브랜치는 흐리게 두고, 좁아지면 열기 버튼과 함께 다음 줄로 넘어가도록 한 Box로 묶는다
     const branch = where?.branch && where.branch !== where.name ? where.branch : undefined
+    // ●는 커밋 안 한 파일 수, ↑는 푸시 안 한 커밋 수. 0이면 붙이지 않는다
+    const marks = [where?.changes ? `●${where.changes}` : '', where?.unpushed ? `↑${where.unpushed}` : '']
+      .filter(Boolean)
+      .join(' ')
     const hasUsage = !!snap && (snap.context !== undefined || snap.limits.length > 0)
 
     if (!hasUsage && !where) {
@@ -425,7 +478,7 @@ export const register: Register = (on, options) => {
                   {shorten(where.name)}
                 </Text>
               </Button>
-              {branch || editor ? (
+              {branch || marks || editor ? (
                 <Box flexDirection="row" alignItems="center" gap="xs">
                   {branch ? (
                     <Button key="copy-branch" plain dimColor onPress={copy('브랜치', branch)}>
@@ -433,6 +486,11 @@ export const register: Register = (on, options) => {
                         {shorten(branch)}
                       </Text>
                     </Button>
+                  ) : null}
+                  {marks ? (
+                    <Text size="footnote" tabular>
+                      {marks}
+                    </Text>
                   ) : null}
                   {editor ? (
                     <Button key="open-editor" label={`${editor}에서 열기`} variant="secondary" onPress={openInEditor} />
@@ -456,13 +514,14 @@ export const register: Register = (on, options) => {
               <Button key="copy-path" plain onPress={copy('경로', where.path)}>
                 <Text>{shorten(where.name)}</Text>
               </Button>
-              {branch || editor ? (
+              {branch || marks || editor ? (
                 <Box flexDirection="row" gap={1}>
                   {branch ? (
                     <Button key="copy-branch" plain dimColor onPress={copy('브랜치', branch)}>
                       <Text>{shorten(branch)}</Text>
                     </Button>
                   ) : null}
+                  {marks ? <Text>{marks}</Text> : null}
                   {editor ? <Button key="open-editor" label={`${editor}에서 열기`} onPress={openInEditor} /> : null}
                 </Box>
               ) : null}
