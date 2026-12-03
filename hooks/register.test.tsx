@@ -387,3 +387,22 @@ test('브랜치명은 흐리게, 폴더명은 진하게 그린다', async ($, on
     await ui.unmount()
   }
 })
+
+test('복사 응답이 없으면 실패로 단정하지 않고 확인하지 못했다고 알린다', async ($, on) => {
+  const toasts: string[] = []
+  standInsForMainCheckout(on, [])
+  on('ui.copy', () => ({ value: { isCopied: false, reason: 'unanswered' } }))
+  on('ui.toast', (_, e) => {
+    toasts.push(e.text)
+
+    return { value: undefined }
+  })
+
+  await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  await ui.press({ key: 'copy-branch' })
+  expect(toasts).toEqual(['브랜치 복사 여부를 확인하지 못했습니다 · main'])
+  await ui.unmount()
+})

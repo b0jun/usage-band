@@ -257,6 +257,13 @@ export const register: Register = (on, options) => {
         return
       }
 
+      // 원격 앱이 답하지 않으면 복사됐을 수도 있으므로 실패로 단정하지 않는다
+      if (r?.reason === 'unanswered') {
+        $.ui.toast(`${what} 복사 여부를 확인하지 못했습니다 · ${text}`)
+
+        return
+      }
+
       $.ui.toast(`${what}를 복사하지 못했습니다${r ? `: ${COPY_FAIL[r.reason]}` : ''}`)
     }
 
