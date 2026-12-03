@@ -1,7 +1,7 @@
 import type { On } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 
-import { parsePlace } from './register'
+import { parsePlace, shorten } from './register'
 
 const NOW = new Date(2026, 10, 13, 10, 0).getTime()
 const FIVE_HOUR_RESET = new Date(2026, 10, 13, 15, 20).toISOString()
@@ -325,6 +325,65 @@ test('폴더명·브랜치명 버튼에는 이름만 보이고 복사 문구를 
     expect((await ui.find({ type: 'Button', key: 'copy-path' }))?.props.label).toBe('repo')
     expect((await ui.find({ type: 'Button', key: 'copy-branch' }))?.props.label).toBe('main')
     expect((await ui.findAll({ type: 'Text' })).map(t => t.text)).toEqual(['메인', 'repo', 'main'])
+    await ui.unmount()
+  }
+})
+
+test('긴 이름은 앞뒤를 남기고 가운데를 … 로 줄인다', () => {
+  expect(shorten('feat')).toBe('feat')
+  expect(shorten('a'.repeat(24))).toBe('a'.repeat(24))
+  expect(shorten('chemistry-pricing-plan-ja-review-mypage-plan-9a1229')).toBe('chemistry-pr…plan-9a1229')
+  expect(Array.from(shorten('가'.repeat(40))).length).toBe(24)
+})
+
+test('폴더명·브랜치명이 길면 줄여서 보여주고, 누르면 전체 값을 복사한다', async ($, on) => {
+  const path = '/repo/.claude/worktrees/chemistry-pricing-plan-ja-review-mypage-plan-9a1229'
+  const branch = 'feature/chemistry-pricing-plan-ja-review-mypage-plan'
+  const copies: string[] = []
+  on('clock.now', () => ({ value: NOW }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 200000 }, rateLimits: [] } }))
+  on('session.cwd', () => ({ value: path }))
+  on('process.run', (_, e) => {
+    const stdout = e.argv[0] === 'git' ? `${path}\n/repo/.git/worktrees/x\n/repo/.git\n${branch}\n` : ''
+
+    return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('ui.copy', (_, e) => {
+    copies.push(e.text)
+
+    return { value: { isCopied: true } }
+  })
+  on('ui.toast', () => ({ value: undefined }))
+
+  await $.session.start({ cwd: path, surface: 'desktop', isInteractive: true })
+
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+
+    expect((await ui.findAll({ type: 'Text' })).map(t => t.text)).toEqual([
+      '워크트리',
+      'chemistry-pr…plan-9a1229',
+      'feature/chem…mypage-plan',
+    ])
+    await ui.press({ key: 'copy-path' })
+    await ui.press({ key: 'copy-branch' })
+    await ui.unmount()
+  }
+
+  expect(copies).toEqual([path, branch, path, branch])
+})
+
+test('브랜치명은 흐리게, 폴더명은 진하게 그린다', async ($, on) => {
+  standInsForMainCheckout(on, [])
+
+  await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+
+    expect((await ui.find({ type: 'Button', key: 'copy-branch' }))?.props.dimColor).toBe(true)
+    expect((await ui.find({ type: 'Button', key: 'copy-path' }))?.props.dimColor).toBeUndefined()
     await ui.unmount()
   }
 })

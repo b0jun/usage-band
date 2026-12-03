@@ -10,6 +10,8 @@ const place = atom({ plugin: 'usage-band', key: 'place' } as const, null)
 const DEFAULT_EDITOR = 'Zed'
 const PLACE_LABEL = { worktree: '워크트리', main: '메인', folder: '폴더' } as const
 const COPY_FAIL = { 'no-surface': '그릴 화면이 없음', 'no-clipboard': '클립보드에 쓸 수 없음', refused: '다른 플러그인이 막음' } as const
+// 띠에서 폴더명·브랜치명 하나가 차지할 최대 글자 수. 넘으면 가운데를 줄인다
+const NAME_MAX = 24
 
 const WARN = 70
 const CRIT = 90
@@ -95,6 +97,20 @@ type Dollar = Pick<CoreEngineInterface, 'state' | 'ui' | 'clock'>
 type PlaceDollar = Pick<CoreEngineInterface, 'state' | 'session' | 'process'>
 
 const baseName = (path: string) => path.replace(/\/+$/, '').split('/').pop() || path
+
+// 워크트리 이름 끝의 구분용 꼬리(-9a1229 등)가 남도록 앞뒤를 살리고 가운데를 줄인다
+export const shorten = (text: string, max = NAME_MAX): string => {
+  const chars = Array.from(text)
+
+  if (chars.length <= max) {
+    return text
+  }
+
+  const head = Math.ceil((max - 1) / 2)
+  const tail = max - 1 - head
+
+  return `${chars.slice(0, head).join('')}…${chars.slice(chars.length - tail).join('')}`
+}
 
 // git worktree면 --git-dir과 --git-common-dir이 서로 다르다
 export const parsePlace = (cwd: string, exitCode: number, stdout: string): Place => {
@@ -197,6 +213,8 @@ export const register: Register = (on, options) => {
 
     const snap = await read($, snapshot)
     const where = await read($, place)
+    // 폴더명과 같은 브랜치는 한 번만 보여준다. 브랜치는 흐리게 두고, 좁아지면 열기 버튼과 함께 다음 줄로 넘어가도록 한 Box로 묶는다
+    const branch = where?.branch && where.branch !== where.name ? where.branch : undefined
     const hasUsage = !!snap && (snap.context !== undefined || snap.limits.length > 0)
 
     if (!hasUsage && !where) {
@@ -275,24 +293,28 @@ export const register: Register = (on, options) => {
           })}
           </Box>
           {where ? (
-            <Box flexDirection="row" alignItems="center" gap="xs">
+            <Box flexDirection="row" flexWrap="wrap" alignItems="center" gap="xs">
               <Text size="footnote" dimColor>
                 {PLACE_LABEL[where.kind]}
               </Text>
               <Button key="copy-path" plain onPress={copy('경로', where.path)}>
                 <Text size="footnote" weight="medium">
-                  {where.name}
+                  {shorten(where.name)}
                 </Text>
               </Button>
-              {where.branch && where.branch !== where.name ? (
-                <Button key="copy-branch" plain onPress={copy('브랜치', where.branch)}>
-                  <Text size="footnote" dimColor mono>
-                    {where.branch}
-                  </Text>
-                </Button>
-              ) : null}
-              {editor ? (
-                <Button key="open-editor" label={`${editor}에서 열기`} variant="secondary" onPress={openInEditor} />
+              {branch || editor ? (
+                <Box flexDirection="row" alignItems="center" gap="xs">
+                  {branch ? (
+                    <Button key="copy-branch" plain dimColor onPress={copy('브랜치', branch)}>
+                      <Text size="footnote" mono>
+                        {shorten(branch)}
+                      </Text>
+                    </Button>
+                  ) : null}
+                  {editor ? (
+                    <Button key="open-editor" label={`${editor}에서 열기`} variant="secondary" onPress={openInEditor} />
+                  ) : null}
+                </Box>
               ) : null}
             </Box>
           ) : null}
@@ -306,17 +328,21 @@ export const register: Register = (on, options) => {
       return (
         <Box flexDirection="row" flexWrap="wrap" columnGap={3}>
           {where ? (
-            <Box flexDirection="row" gap={1}>
+            <Box flexDirection="row" flexWrap="wrap" gap={1}>
               <Text dimColor>{PLACE_LABEL[where.kind]}</Text>
               <Button key="copy-path" plain onPress={copy('경로', where.path)}>
-                <Text>{where.name}</Text>
+                <Text>{shorten(where.name)}</Text>
               </Button>
-              {where.branch && where.branch !== where.name ? (
-                <Button key="copy-branch" plain onPress={copy('브랜치', where.branch)}>
-                  <Text dimColor>{where.branch}</Text>
-                </Button>
+              {branch || editor ? (
+                <Box flexDirection="row" gap={1}>
+                  {branch ? (
+                    <Button key="copy-branch" plain dimColor onPress={copy('브랜치', branch)}>
+                      <Text>{shorten(branch)}</Text>
+                    </Button>
+                  ) : null}
+                  {editor ? <Button key="open-editor" label={`${editor}에서 열기`} onPress={openInEditor} /> : null}
+                </Box>
               ) : null}
-              {editor ? <Button key="open-editor" label={`${editor}에서 열기`} onPress={openInEditor} /> : null}
             </Box>
           ) : null}
           {meters.map(m => {
